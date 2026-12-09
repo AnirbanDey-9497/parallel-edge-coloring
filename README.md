@@ -13,7 +13,7 @@ scheme, an application benchmark, a correctness checker and a benchmark harness.
 
 ```bash
 bash scripts/build.sh        # fetches ParlayLib, builds with CMake (or plain g++ if no CMake)
-./build/test_coloring        # 61 graphs × every algorithm and variant
+./build/test_coloring        # 66 graphs × every algorithm and variant
 ```
 
 Boost is optional. If CMake finds it, the `boost-mg` baseline is enabled.

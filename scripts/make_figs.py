@@ -110,3 +110,28 @@ axes[1].set_xlim(3, 68)
 fig.suptitle("Coloring never beats atomics; owner-computes gather wins up to ~45 values per cell and is bit-reproducible", x=0.02, ha="left", fontsize=10, weight="bold", y=1.04)
 save(fig, "fig_flux")
 print("ok", sorted(os.listdir(OUT)))
+
+# ---------- Fig: batch policies (needs results_ab) ----------
+abp = os.path.join(R, "results_ab/results.csv")
+if os.path.exists(abp):
+    b = load("results_ab/results.csv")
+    t = b.groupby(["graph", "algo"]).time_s.median().unstack()
+    base = t["par-rand-fg-up"]
+    t = t.assign(delta=b.groupby("graph").delta.first()).sort_values("delta")
+    labels = [short(g) for g in t.index]
+    labels = [l.replace("hubs2000000_8_D16384_K8", "hubs").replace("reg500000_D64", "reg") for l in labels]
+    yy = np.arange(len(t))
+    fx = base.reindex(t.index) / t["par-rand-fg-up-fixedP"]; ab = base.reindex(t.index) / t["par-rand-fg-up-ab"]
+    fig, ax = plt.subplots(figsize=(5.6, 4.0))
+    for k in range(len(t)):
+        ax.plot([min(fx.iloc[k], ab.iloc[k]), max(fx.iloc[k], ab.iloc[k])], [yy[k]] * 2, color="#e6e6e6", lw=3, zorder=1)
+    ax.scatter(fx, yy, s=42, color=GREY, zorder=2, label="Fixed batch (10\u2076 edges)")
+    ax.scatter(ab, yy, s=42, color=BLUE, zorder=3, label="Balanced adaptive (-ab)")
+    ax.axvline(1, color=INK2, lw=1);
+    ax.set_xscale("log", base=2); ax.set_xticks([0.25, 0.5, 1, 2]); ax.set_xticklabels(["0.25\u00d7", "0.5\u00d7", "1\u00d7", "2\u00d7"])
+    ax.set_xlim(0.2, 2.6)
+    ax.set_yticks(yy); ax.set_yticklabels([f"{l} (\u0394={int(d):,})" for l, d in zip(labels, t.delta)]); ax.invert_yaxis()
+    ax.set_xlabel("Speedup over the original adaptive batch (from scratch, 128 threads)")
+    ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(0, -0.13), ncol=2)
+    ax.set_title("-ab beats the original rule on all 12 graphs (1.5\u00d7 geo-mean);\nfixed batch is often faster but 5.5\u00d7 slower on reg")
+    save(fig, "fig_batch")
