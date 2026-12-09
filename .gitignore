@@ -1,0 +1,17 @@
+build*/
+external_parlaylib
+data
+data/
+data_big/
+results*/
+slurm-*.out
+*.out
+*.bin
+*.tar*
+*.gz
+.venv/
+__pycache__/
+*.log
+*.zip
+*.log
+*.zip
