@@ -1,6 +1,6 @@
 # Parallel (Δ+1)-Edge Coloring on Multicore CPUs
 
-CMSC 858N project (Anirban, Ethan, Yinuo). C++17 + [ParlayLib](https://github.com/cmuparlay/parlaylib).
+ C++17 + [ParlayLib](https://github.com/cmuparlay/parlaylib).
 
 Vizing's theorem says every simple graph can be edge-colored with Δ+1 colors, and
 Misra–Gries (1992) does it sequentially. Whether it can be done in polylog depth
