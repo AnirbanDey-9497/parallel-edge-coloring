@@ -1,0 +1,415 @@
+%% SPAA 2027 paper (cycle 2: abstract Jan 22, paper Jan 29, 2027, AoE).
+%% ACM sigconf, page numbers on. Body limit: 10 pages, excluding the
+%% title page, bibliography and appendix.
+%%
+%% ---------------------------------------------------------------------------
+%% SWITCH: \anonfalse = named version (to share with your professor)
+%%         \anontrue  = anonymous SPAA submission (title page + self-assessment,
+%%                      no names, anonymized code link, line numbers)
+%% ---------------------------------------------------------------------------
+\newif\ifanon
+\anonfalse
+\ifanon
+  \documentclass[sigconf,review,anonymous]{acmart}
+\else
+  \documentclass[sigconf]{acmart}
+\fi
+\settopmatter{printfolios=true,printacmref=false}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\acmConference[SPAA '27]{39th ACM Symposium on Parallelism in Algorithms and Architectures}{June 2027}{Atlanta, GA, USA}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{amsthm}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\vc}{(vertex,\,color)}
+\newcommand{\Dp}{\Delta{+}1}
+
+\begin{document}
+
+\title{Reserve Colors, Not Vertices: Practical Parallel $(\Delta{+}1)$-Edge Coloring at Billion-Edge Scale}
+
+\ifanon
+\author{Anonymous Author(s)}
+\affiliation{\institution{Submission to SPAA 2027}\country{}}
+\else
+\author{Anirban Dey}
+\affiliation{\institution{University of Maryland}\city{College Park}\state{MD}\country{USA}}
+\email{anirbandey9497@gmail.com}
+\fi
+
+\begin{abstract}
+Vizing's theorem guarantees that every simple graph can be edge-colored with $\Delta+1$ colors, and the Misra--Gries algorithm finds such a coloring sequentially. Recent theory gives parallel algorithms with depth polynomial in $\Delta$, but no implementation has been reported, and the obvious way to parallelize Misra--Gries, with deterministic reservations on vertices, needs about $\Delta$ rounds because every repair at a high-degree vertex reserves that vertex. We show that this serialization is an artifact of reservation granularity. Each Misra--Gries step depends only on a small set of \vc{} facts, so we plan steps read-only, reserve exactly those pairs, and replay the winners. Combined with a uniformly random choice among free colors, this lets many repairs at the same hub commit in the same round; a simple argument predicts $O(\log\Delta)$ rounds per hub, and on hub graphs with $\Delta$ up to $64{,}532$ the round count stays at 18--20 instead of $\Delta$. We embed the repair in a hybrid that runs speculative parallel greedy, uncolors the edges whose colors fall outside the $\Delta+1$ palette, and repairs the few remaining edges. On a 128-core machine the hybrid always produces a $(\Delta+1)$-coloring, costs within 15\% of parallel greedy on skewed graphs, and is 4--24$\times$ faster than sequential Misra--Gries on 12 real and synthetic graphs up to 1.8 billion edges (Friendster: 82\,s versus 2{,}005\,s). We also report where the approach does not help: on dense near-regular graphs sequential randomized Misra--Gries remains faster. Finally, we evaluate batch-dynamic recoloring and the classical use of edge coloring for race-free face loops in CFD, where we find that coloring is not faster than atomics or an owner-computes gather on current CPUs and GPUs.
+\end{abstract}
+
+
+\begin{CCSXML}
+<ccs2012>
+<concept><concept_id>10003752.10003809.10010170</concept_id><concept_desc>Theory of computation~Parallel algorithms</concept_desc><concept_significance>500</concept_significance></concept>
+<concept><concept_id>10003752.10003809.10003635</concept_id><concept_desc>Theory of computation~Graph algorithms analysis</concept_desc><concept_significance>500</concept_significance></concept>
+</ccs2012>
+\end{CCSXML}
+\ccsdesc[500]{Theory of computation~Parallel algorithms}
+\ccsdesc[500]{Theory of computation~Graph algorithms analysis}
+\keywords{edge coloring, Vizing's theorem, Misra--Gries, deterministic reservations, parallel graph algorithms, batch-dynamic algorithms}
+
+\maketitle
+
+\ifanon
+\newpage %% move the self-assessment into the right column of the title page
+\section*{Self-Assessment of Relevance}
+\noindent
+\emph{Fit.} Parallel algorithms for a classical graph problem, with an implementation on a shared-memory multicore (ParlayLib) and experiments up to 1.8B edges; theory and experiments are mixed.
+\emph{Novelty.} (1) Reservation at \vc{} granularity for Misra--Gries steps, with a read-only plan/replay discipline that makes concurrent winners provably equivalent to a sequential order; recent theoretical parallel Vizing algorithms require concurrently processed fans to be vertex-disjoint. (2) The observation that the free-color \emph{pick rule} decides whether finer reservations help at all (smallest-free picks still need $\approx\Delta$ rounds), with a short argument for $O(\log\Delta)$ rounds per hub under uniform picks that matches measurements. (3) A batch-size rule that is never slower than the previous one on our inputs.
+\emph{Evidence.} 14 inputs including Friendster, uk-2002 and three NASA CFD meshes; ablations of every design choice; stress inputs that show where the approach fails; a batch-dynamic study and an application study whose result is negative for coloring.
+\emph{Limitations stated up front.} We give no worst-case depth bound; the $O(\log\Delta)$ argument assumes conflicts concentrate at one hub.
+
+\clearpage
+\fi
+
+%% ============================================================================
+\section{Introduction}
+
+A proper edge coloring assigns colors to edges so that edges sharing an endpoint differ. Every graph needs at least $\Delta$ colors, where $\Delta$ is the maximum degree, and Vizing's theorem~\cite{Vizing64} shows that $\Delta+1$ always suffice. Deciding whether $\Delta$ colors suffice is NP-complete~\cite{Holyer81}, so $\Delta+1$ is the natural target. Sequentially, the Misra--Gries algorithm~\cite{MisraGries92} colors one edge at a time by rotating a \emph{fan} of edges around one endpoint and, when needed, flipping a two-colored \emph{alternating path}; it runs in $O(mn)$ time, and near-linear randomized algorithms are now known~\cite{AssadiEtAl25}.
+
+Parallel $(\Delta+1)$-edge coloring has a long theoretical history, starting with the algorithm of Karloff and Shmoys~\cite{KarloffShmoys87}, whose depth is polynomial in $\Delta$ and $\log n$. Recent work has sharply improved the dependence on $\Delta$: Elkin and Khuzman give $O(\Delta^4\log^4 n)$ time with $O(m\Delta)$ processors~\cite{ElkinKhuzman26}, Fineman and Mohammadi give $O(\Delta^2\log^2 n\log\Delta)$ randomized span~\cite{FinemanMohammadi26}, and Giliberti, Hajiaghayi and Yun give $\tilde O(\min\{\Delta,\sqrt n\})$ depth~\cite{GilibertiHY26}. These results are theoretical; none reports an implementation, and polynomial-in-$\Delta$ depth is far from practical on social and web graphs with $\Delta$ in the tens or hundreds of thousands.
+
+In practice, edge colorings are computed by greedy heuristics, which are fast and parallel but may use many more than $\Delta+1$ colors. This paper asks how close a practical parallel implementation can get to the speed of parallel greedy while always meeting Vizing's bound.
+
+\paragraph{The obstacle.} A natural way to parallelize Misra--Gries is deterministic reservations~\cite{BlellochFGS12}: in each round, a batch of uncolored edges computes the set of vertices its step would touch, reserves them with a priority write, and the edges that win all their reservations apply their steps. This is correct but serializes badly. Every uncolored edge at a hub of degree $d$ reserves that hub, so at most one of them commits per round, and the round count is at least the number of uncolored edges at the busiest vertex, which is about $\Delta$ when coloring from scratch. On rmat22 ($\Delta=159{,}478$) the vertex-grain version takes 159{,}582 rounds.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item \textbf{\vc{} reservations (\S\ref{sec:fine}).} A Misra--Gries step reads and writes only facts of the form ``color $k$ at vertex $v$ is free'' or ``is held by edge $e$''. We compute each step read-only as a \emph{plan}: its final edge recolorings plus the set of \vc{} pairs it read or will write. Plans reserve exactly those pairs; winners replay their recolorings without re-reading state. We prove that the winners of a round are equivalent to some sequential order of valid Misra--Gries steps (Lemma~\ref{lem:safety}).
+\item \textbf{The pick rule matters (\S\ref{sec:pick}).} Finer reservations alone do not help if every fan at a hub picks the smallest free color. With a uniformly random free color, a short argument gives a constant success probability per round per contending edge at a hub, hence $O(\log\Delta)$ rounds per hub (Proposition~\ref{prop:rounds}); measured rounds on hub graphs stay at 18--20 for $\Delta$ from 26 to $64{,}532$.
+\item \textbf{A hybrid that is always $(\Delta+1)$ and almost as fast as greedy (\S\ref{sec:hybrid}).} Speculative parallel greedy colors almost every edge within the $\Delta+1$ palette; we uncolor the few edges outside it and repair them. The hybrid is within 15\% of parallel greedy on skewed graphs and 4--24$\times$ faster than sequential Misra--Gries on 12 graphs up to 1.8B edges.
+\item \textbf{A balanced batch-size rule (\S\ref{sec:batch})} that wastes fewer plans and is 1.5$\times$ faster (geometric mean) than the rule it replaces.
+\item \textbf{An evaluation that includes negative results (\S\ref{sec:eval}).} Ablations of every choice; stress inputs (cliques, circulants, an adversarial ``trap'' gadget) where sequential randomized Misra--Gries wins; batch-dynamic updates; and an application study showing that, for CFD face loops, coloring is slower than atomics and an owner-computes gather on CPU and GPU.
+\end{itemize}
+
+%% ============================================================================
+\section{Background}
+\label{sec:bg}
+
+\paragraph{Notation.} $G=(V,E)$ is simple with $n$ vertices, $m$ edges and maximum degree $\Delta$. A partial coloring $\chi: E\to\{0,\dots,\Delta\}\cup\{\bot\}$ is proper if colored edges at each vertex have distinct colors. Color $k$ is \emph{free} at $v$ if no edge at $v$ has color $k$. Because $\deg(v)\le\Delta$, every vertex has at least one free color among $\Delta+1$; a vertex with $u$ uncolored incident edges has at least $u+1$ free colors.
+
+\paragraph{The Misra--Gries step.} To color an uncolored edge $(X,f_0)$, build a \emph{fan} $f_0,f_1,\dots,f_k$ around the center $X$: choose a color $d_i$ free at $f_i$; if $d_i$ is free at $X$ stop, otherwise let $f_{i+1}$ be the other endpoint of the $d_i$-colored edge at $X$, stopping also if it is already in the fan. Let $d=d_k$ and let $c$ be free at $X$. If $d$ is not free at $X$, flip the maximal path from $X$ whose edges alternate colors $d,c$; afterwards $d$ is free at $X$. Then find the first $w=f_j$ such that $f_0,\dots,f_j$ is still a fan and $d$ is free at $w$, rotate the colors of the fan prefix by one position, and color $(X,w)$ with $d$. The step is correct for any choice of free colors~\cite{MisraGries92}; we exploit this freedom. We use the lower-degree endpoint of the edge as the center.
+
+\paragraph{Deterministic reservations.} Blelloch et al.~\cite{BlellochFGS12} parallelize a sequential loop over items with priorities: each round takes a prefix batch of the remaining items, each item writes its priority into the cells it will touch with a priority (minimum) write, items that hold all their cells \emph{win} and commit, and losers retry in the next round. The outcome equals the sequential order given by the priorities. We use random priorities, re-drawn each round, unless noted.
+
+%% ============================================================================
+\section{Parallel Misra--Gries Repair}
+\label{sec:algo}
+
+Our framework repairs a set $U$ of uncolored edges in rounds of four parallel phases: \textsc{Plan} (each edge in the batch computes its step on the current coloring, read-only), \textsc{Reserve} (priority writes into reservation cells), \textsc{Check} (an edge wins if it holds all its cells) and \textsc{Apply} (winners modify the coloring). Losers are carried into the next round. The variants differ in what a cell is.
+
+\subsection{Vertex grain}
+In the baseline, the cells are vertices: an edge reserves its center, every fan vertex and every vertex on its alternating path. Winners are vertex-disjoint and their steps commute. As argued in the introduction, all uncolored edges at a vertex $v$ reserve $v$ (as center or as fan leaf $f_0$), so at most one of them wins per round, and coloring from scratch needs at least $\max_v \deg(v)\approx\Delta$ rounds on graphs with hubs.
+
+\subsection{\vc{} grain}
+\label{sec:fine}
+
+Figure~\ref{fig:idea} shows the idea and Algorithm~\ref{alg:round} one round. A Misra--Gries step consults the coloring only through queries ``which edge has color $k$ at $v$, if any'' and changes it only by recoloring edges. We therefore compute each step as a \emph{plan} $P$ consisting of
+\begin{itemize}
+\item $\mathit{ops}(P)$: the list of edges it recolors with their final colors (fan rotation, path flip and the new edge), and
+\item $\mathit{keys}(P)$: every pair $(v,k)$ that the planning queried, plus, for every edge $(x,y)$ in $\mathit{ops}(P)$ that changes from color $k_{\mathrm{old}}$ to $k_{\mathrm{new}}$, the pairs $(x,k_{\mathrm{old}}),(y,k_{\mathrm{old}}),(x,k_{\mathrm{new}}),(y,k_{\mathrm{new}})$.
+\end{itemize}
+The plan is computed without writing anything: the path flip is simulated, so fan-rotation queries after the flip are answered by a function that maps $c\leftrightarrow d$ on path edges. In \textsc{Reserve}, each pair is hashed into a concurrent open-addressing table that stores the minimum priority; in \textsc{Check}, a plan wins if it holds all its keys; in \textsc{Apply}, winners replay $\mathit{ops}(P)$ without re-reading the coloring.
+
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,
+  hub/.style={circle,draw,thick,fill=gray!15,minimum size=6mm,inner sep=0pt,font=\small},
+  nb/.style={circle,draw,minimum size=4.5mm,inner sep=0pt,font=\scriptsize},
+  unc/.style={densely dashed,thick},
+  win/.style={font=\scriptsize,text=black},
+  lose/.style={font=\scriptsize,text=gray}]
+\begin{scope}
+  \node[font=\small\bfseries] at (0,1.55) {vertex grain};
+  \node[hub] (v) at (0,0) {$v$};
+  \foreach \i/\a in {1/150,2/110,3/70,4/30} {\node[nb] (u\i) at (\a:1.15) {$u_\i$}; \draw[unc] (v)--(u\i);}
+  \node[win] at (0,-0.7) {all 4 plans reserve $v$};
+  \node[win] at (0,-1.05) {$\Rightarrow$ 1 winner per round};
+\end{scope}
+\begin{scope}[xshift=4.2cm]
+  \node[font=\small\bfseries] at (0,1.55) {(vertex,\,color) grain};
+  \node[hub] (w) at (0,0) {$v$};
+  \foreach \i/\a/\c in {1/150/3,2/110/7,3/70/1,4/30/5} {\node[nb] (x\i) at (\a:1.15) {$u_\i$}; \draw[unc] (w)--node[pos=0.55,fill=white,inner sep=0.5pt,font=\tiny]{\c} (x\i);}
+  \node[win] at (0,-0.7) {keys $(v,3),(v,7),(v,1),(v,5)$};
+  \node[win] at (0,-1.05) {$\Rightarrow$ all 4 can win};
+\end{scope}
+\end{tikzpicture}
+\caption{Four uncolored edges at a hub $v$. With vertex reservations every plan reserves $v$, so one commits per round. Plans that pick different free colors at $v$ (edge labels) reserve disjoint \vc{} pairs and commit together.}
+\label{fig:idea}
+\end{figure}
+
+\begin{algorithm}[t]
+\caption{One round of \vc{}-grain repair}
+\label{alg:round}
+\small
+\begin{algorithmic}[1]
+\Require proper partial coloring $\chi$; batch $B$ of uncolored edges; fresh random priorities $\pi$
+\ForAll{$e\in B$ \textbf{in parallel}} \Comment{\textsc{Plan}: read-only}
+  \State $P_e\gets$ Misra--Gries step for $e$ on $\chi$, picking free colors uniformly; record $\mathit{ops}(P_e)$, $\mathit{keys}(P_e)$
+\EndFor
+\ForAll{$e\in B$, $(v,k)\in \mathit{keys}(P_e)$ \textbf{in parallel}} \Comment{\textsc{Reserve}}
+  \State $T[(v,k)]\gets\min(T[(v,k)],\pi(e))$ \Comment{priority write}
+\EndFor
+\State $W\gets\{e\in B: T[(v,k)]=\pi(e)$ for all $(v,k)\in\mathit{keys}(P_e)\}$ \Comment{\textsc{Check}}
+\ForAll{$e\in W$ \textbf{in parallel}} \Comment{\textsc{Apply}}
+  \State replay $\mathit{ops}(P_e)$ on $\chi$ (per-vertex lock around table updates)
+\EndFor
+\State clear $T$ for all reserved keys; \Return $B\setminus W$ \Comment{losers retry next round}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{lemma}[Safety]
+\label{lem:safety}
+Let $P_1,\dots,P_r$ be the winning plans of a round, all computed on the same proper partial coloring $\chi$. Applying all of them yields the same coloring as applying them one after another, in any order, as sequential Misra--Gries steps; in particular the result is a proper partial $(\Delta+1)$-coloring with $r$ more colored edges.
+\end{lemma}
+\begin{proof}[Proof sketch]
+Winners hold disjoint key sets, since each key is held by a single priority. Consider applying $P_1,\dots,P_r$ in order. Before $P_i$ is applied, the coloring differs from $\chi$ only in edges recolored by $P_1,\dots,P_{i-1}$; each such change touches only pairs in $\mathit{keys}(P_j)$, $j<i$, which are disjoint from $\mathit{keys}(P_i)$. Every answer that planning $P_i$ received is about a pair in $\mathit{keys}(P_i)$, so re-running the step of $P_i$ on the current coloring would make the same choices and produce the same $\mathit{ops}(P_i)$. Hence each application is a valid Misra--Gries step, which preserves properness and colors one more edge. The final coloring is independent of order because the $\mathit{ops}$ sets of different winners change disjoint pairs.
+\end{proof}
+
+Two winners may write different colors at the same vertex in the same round. The coloring is stored per vertex as a small hash table (color $\to$ edge) plus a bitset over $[0,\deg(v)]$ (\S\ref{sec:impl}); the updates of different winners are logically independent because they touch different colors, but they can share one physical table, whose open addressing and backward-shift deletion may move entries of other colors. Each single insert or erase therefore takes a per-vertex spinlock. Winners at a hub serialize only on these short updates; their planning, reservation and checking run fully in parallel.
+
+\subsection{Choosing free colors}
+\label{sec:pick}
+
+Finer cells only help if plans at the same hub use different colors there. The planning chooses a free color at every fan leaf and at the center. We compare three rules: \emph{smallest free} color; \emph{offset}, the first free color at or after a pseudo-random start; and \emph{uniform}, a uniformly random free color (selected with a popcount-based rank query on the bitset).
+
+With smallest-free picks, all plans whose first fan leaf is the hub $v$ query the same pair $(v,d_0)$, so they all conflict and the round count stays near $\Delta$ even at \vc{} grain (Figure~\ref{fig:rounds}, dashed line). With uniform picks, conflicts at the hub become collisions in a balls-into-bins game.
+
+\begin{proposition}
+\label{prop:rounds}
+Consider a hub $v$ with $u$ uncolored incident edges in the batch, each of whose plans queries $v$ only at one pair $(v,d)$ with $d$ drawn uniformly from the free colors at $v$, and assume these are the only conflicts. Each such plan wins its key at $v$ with probability at least $1/e$, so in expectation at most a $1-1/e$ fraction of the uncolored edges at $v$ remains after each round, and after $\ln\Delta/\ln\frac{e}{e-1}+O(1)\approx 2.18\ln\Delta$ rounds the expected number left is below one.
+\end{proposition}
+\begin{proof}
+At least $u+1$ colors are free at $v$. A fixed plan avoids each of the other $u-1$ independent picks with probability at least $1-\frac1{u+1}$, hence wins with probability at least $(1-\frac1{u+1})^{u-1}\ge 1/e$; even when it collides, the minimum-priority plan among colliders wins, which only helps. Linearity of expectation gives the decay, and $\Delta(1-1/e)^t<1$ for $t>\ln\Delta/\ln\frac{e}{e-1}$.
+\end{proof}
+
+The assumption is strong: a plan also reserves pairs at its center and along its path, and on near-regular graphs every vertex is a hub for its neighbors. The proposition explains the behavior on graphs whose conflicts concentrate at a few high-degree vertices, and \S\ref{sec:eval-rounds} shows where it stops applying. The offset rule is cheaper but correlated: a random start followed by a scan favors free colors that follow long runs of used colors, so it collides more often (19--39 rounds on hub graphs, versus 18--20 for uniform picks).
+
+\subsection{Batch size}
+\label{sec:batch}
+
+The batch is a prefix of the remaining edges in priority order. A larger batch exposes more parallelism but plans more edges that will lose. Our original rule started at $N/100$ edges, doubled the batch when at least half of it won and halved it when fewer than a quarter won. Per-round logs showed that this wastes work: on soc-LiveJournal1 it planned 92M edge attempts to color 43M edges, against 48M for a fixed batch of $10^6$. The \emph{balanced} rule doubles only when at least 90\% of the batch wins and halves below 50\%, keeping wasted plans near 10\%. The batch is capped at $2^{26}$ edges to bound per-round memory on billion-edge graphs.
+
+\subsection{Hybrid: greedy, strip, repair}
+\label{sec:hybrid}
+
+Coloring from scratch with Misra--Gries performs a fan construction for every edge. Most edges, however, can be colored greedily. The hybrid (i) runs a speculative parallel greedy edge coloring, (ii) uncolors every edge whose color exceeds $\Delta$, and (iii) repairs those edges with the framework above.
+
+Our greedy follows the speculate-and-resolve scheme of Gebremedhin and Manne~\cite{GebremedhinManne00} applied to the line graph without building it. In each round every uncolored edge proposes a color free at both endpoints, starting its scan at its rank among the uncolored edges of the endpoint with more uncolored edges, which spreads a hub's edges over distinct free colors; among edges at a vertex that propose the same color, the one with the smallest random priority (re-drawn per round) keeps it. Greedy has no $\Delta+1$ guarantee but in practice uses $\Delta$ plus a small excess (Table~\ref{tab:main}). Since it leaves few edges to repair, the repair phase is short.
+
+\subsection{Batch-dynamic updates}
+\label{sec:dyn}
+Given a $(\Delta'+1)$-coloring of $G$ and a batch of insertions and deletions, we rebuild the graph, transfer the colors of surviving edges, uncolor edges whose colors exceed the new $\Delta$, and repair the new and uncolored edges. Deletions never invalidate a proper coloring, so the repair set is the inserted edges plus edges stripped when $\Delta$ drops.
+
+%% ============================================================================
+\section{Implementation}
+\label{sec:impl}
+
+The implementation is written in C++17 on ParlayLib~\cite{ParlayLib20} and is available as \ifanon an anonymized artifact.\footnote{\url{https://anonymous.4open.science/r/parallel-edge-coloring-2717}}\else open source.\footnote{\url{https://github.com/AnirbanDey-9497/parallel-edge-coloring}}\fi The coloring state stores, for each vertex, an open-addressing hash table from color to edge (size about $2\deg(v)$, with backward-shift deletion) and a bitset over colors $[0,\deg(v)]$ with a hint for the lowest possibly-free word, so memory is $O(m)$ independent of the number of colors. A free color is found in $O(\deg(v)/64)$ time, and a uniformly random free color by drawing a rank and locating it with popcounts. Graphs are stored in CSR with an edge index; loaders stream SNAP, Matrix Market and gzip inputs and cache a binary form. A checker validates every coloring (proper, at most $\Delta+1$ colors) after every run. The test suite covers 66 graphs, including the adversarial inputs of \S\ref{sec:eval-hard}, every algorithm and variant, deterministic replay, and an equivalence test between Jones--Plassmann and sequential greedy; it passes under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+%% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\paragraph{Setup.} CPU experiments use one node with two 64-core AMD EPYC 7763 processors (2.45\,GHz base) and 512\,GiB of memory; GPU experiments use an NVIDIA H100 (80\,GB) and an A100. We compile with GCC 11.3.0 at \texttt{-O3}. We report medians of at least three runs (five for the batch study, seven for the seed study). Across seven seeds, the hybrid's 5--95\% range stays within 3\% of the median on soc-LiveJournal1 and rmat22. Every reported run produced a valid coloring.
+
+\paragraph{Inputs.} Table~\ref{tab:main} lists the main inputs: dual graphs of tetrahedral meshes and of three NASA BSCW wing CFD meshes~\cite{BSCW} (vertices are cells, edges are shared faces; $\Delta\le5$), delaunay\_n24~\cite{DIMACS10}, roadNet-PA, com-youtube, soc-LiveJournal1, com-orkut and com-friendster~\cite{SNAP}, uk-2002~\cite{WebGraph04} and an R-MAT graph~\cite{RMAT04} with $2^{22}$ vertices and average degree 16 (rmat22). Synthetic sweeps use hub graphs (eight hubs of degree $\Delta$ attached to a 2M-vertex degree-8 background) and near-regular random graphs.
+
+\paragraph{Algorithms.} \textsf{seq-mg}: sequential Misra--Gries with smallest-free picks, our fastest sequential exact code (1.6--2.1$\times$ faster than the Boost Graph Library's \texttt{edge\_coloring} on the inputs where Boost finishes). \textsf{seq-greedy}: sequential greedy with bitset first-common-free search. \textsf{greedy}: parallel speculative greedy (\S\ref{sec:hybrid}). \textsf{JP}: Jones--Plassmann~\cite{JonesPlassmann93} on the implicit line graph with random priorities. \textsf{par}: repair from scratch. \textsf{hybrid}: greedy, strip, repair. Unless noted, \textsf{par} and \textsf{hybrid} use random priorities, \vc{} grain and uniform picks.
+
+%% ----------------------------------------------------------------------------
+\subsection{Main result}
+
+\begin{table*}[t]
+\caption{Median time in seconds. Sequential codes use one thread, parallel codes 128 threads. ``Extra'' is the number of colors above $\Delta$ used by parallel greedy; hybrid uses exactly $\Delta+1$ colors on every input. The last column is the speedup of hybrid over seq-mg.}
+\label{tab:main}
+\small
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Graph & $n$ & $m$ & $\Delta$ & seq-mg & seq-greedy & greedy & extra & hybrid & speedup \\
+\midrule
+roadNet-PA & 1.1M & 1.5M & 9 & 0.15 & 0.07 & 0.03 & +1 & 0.04 & 4.3$\times$ \\
+com-youtube & 1.2M & 3.0M & 28,754 & 0.48 & 0.27 & 0.07 & +17 & 0.09 & 5.5$\times$ \\
+wing\_coarse & 3.6M & 8.3M & 5 & 1.54 & 0.34 & 0.17 & +4 & 0.26 & 5.9$\times$ \\
+tet120 & 10.4M & 20.6M & 4 & 2.84 & 0.60 & 0.28 & +3 & 0.51 & 5.6$\times$ \\
+wing\_medium & 11.6M & 26.1M & 5 & 5.46 & 1.13 & 0.41 & +4 & 0.55 & 9.9$\times$ \\
+soc-LiveJournal1 & 4.8M & 42.9M & 20,333 & 14.06 & 5.99 & 0.92 & +15 & 0.97 & 14.5$\times$ \\
+delaunay\_n24 & 16.8M & 50.3M & 26 & 7.50 & 3.04 & 0.43 & +2 & 0.45 & 16.6$\times$ \\
+rmat22 & 4.2M & 64.1M & 159,478 & 27.30 & 17.91 & 3.48 & +25 & 3.17 & 8.6$\times$ \\
+wing\_fine & 36.0M & 79.9M & 5 & 20.85 & 3.80 & 1.16 & +4 & 1.61 & 12.9$\times$ \\
+com-orkut & 3.1M & 117.2M & 33,313 & 55.99 & 20.36 & 3.40 & +27 & 3.73 & 15.0$\times$ \\
+uk-2002 & 18.5M & 261.8M & 194,955 & 67.87 & 15.69 & 2.60 & +23 & 2.94 & 23.1$\times$ \\
+com-friendster & 124.8M & 1,806M & 5,214 & 2,004.9 & 756.4 & 83.0 & +23 & 82.1 & 24.4$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:main} summarizes the main result. Hybrid always uses exactly $\Delta+1$ colors, costs at most 15\% more than parallel greedy on the skewed graphs (up to 1.8$\times$ on the meshes, where more edges need repair), and is 4--24$\times$ faster than sequential Misra--Gries, with the gap growing with graph size. On Friendster (1.8B edges) it finishes in 82\,s with a peak memory of 186\,GB, against 2{,}005\,s for seq-mg.\footnote{The rmat22 hybrid time is the seven-seed median; one 128-thread run in the main sweep measured 6.3\,s because its greedy phase was slow (3.6\,s at 64 threads).}
+
+\paragraph{Why the hybrid is cheap.} On the skewed graphs, greedy leaves only 14--26 edges above $\Delta$, so repair takes under 0.1\,s even on Friendster (0.09\,s of 82\,s). On the meshes greedy leaves 1.7--3.5\% of the edges (1.35M on wing\_fine), and repair takes 0.06--0.4\,s. The fine-grained repair matters most when many uncolored edges meet at a hub, as when coloring from scratch (\S\ref{sec:eval-rounds}) or after a batch of insertions (\S\ref{sec:eval-dyn}); in the hybrid on skewed graphs it mainly supplies the $\Delta+1$ guarantee at negligible cost. Within the hybrid the repair grain therefore matters little; on the meshes the vertex grain repairs 2--2.5$\times$ faster than the \vc{} grain because $\Delta\le5$ and the finer bookkeeping costs more than it saves.
+
+\paragraph{Jones--Plassmann.} Parallel greedy in a random order (JP) happens to reach exactly $\Delta$ colors on the skewed graphs, because their hubs have mostly low-degree neighbors, but it has no such guarantee and is slower: its best time over thread counts is 2.55\,s on soc-LiveJournal1, 9.7\,s on rmat22 and 1.14\,s on com-youtube, versus 0.97, 3.17 and 0.09\,s for hybrid. On tet120, JP with random priorities uses $\Delta+3$ colors; JP in vertex-id order uses $\Delta$ colors in 0.45\,s, comparable to hybrid's 0.51\,s with $\Delta+1$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig_scaling.pdf}
+\caption{Self-speedup of hybrid. Scaling is near-linear to 16 threads and flattens beyond 64, where the irregular memory accesses of greedy limit throughput.}
+\label{fig:scaling}
+\end{figure}
+
+\paragraph{Scaling.} On the four large graphs of Figure~\ref{fig:scaling}, hybrid reaches 21--32$\times$ self-speedup at 128 threads; the smaller graphs reach 10--17$\times$ (com-youtube, roadNet-PA, the meshes), and rmat22 is limited by the slow 128-thread run noted above. Its time is dominated by greedy, and hardware counters show why scaling flattens. The total number of cache misses barely changes with the thread count (39--40 per edge on Friendster at 16, 64 and 128 threads), so no extra work is done, but instructions per cycle fall from 0.42 to 0.11 and the miss traffic levels off at 55--75\,GB/s on the large graphs at 64--128 threads. The greedy phase is limited by irregular memory accesses: this traffic is far below the machine's nominal peak of about 400\,GB/s, which suggests that latency, not peak bandwidth, is the limit. On Friendster, 64 and 128 threads take 80 and 82\,s.
+
+%% ----------------------------------------------------------------------------
+\subsection{Repair rounds}
+\label{sec:eval-rounds}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_rounds.pdf}
+\caption{Repair rounds when coloring from scratch, against $\Delta$. Left: hub graphs; vertex grain and \vc{} grain with smallest-free picks both follow $y=\Delta$ (grey dotted), while uniform picks stay at 18--20 rounds. Right: near-regular graphs, where every vertex is a hub for its neighbors and rounds grow polynomially for every rule. The black dotted curve is the bound of Proposition~\ref{prop:rounds}.}
+\label{fig:rounds}
+\end{figure*}
+
+Figure~\ref{fig:rounds} isolates the repair phase by coloring from scratch. On hub graphs, vertex grain and \vc{} grain with smallest-free picks both need $\approx\Delta$ rounds (64{,}884 and 64{,}792 at $\Delta=64{,}532$). Offset picks need 19--39 rounds and uniform picks 18--20 for every $\Delta$ from 26 to $64{,}532$. The bound of Proposition~\ref{prop:rounds} grows from 18 to 24 rounds over $\Delta=4{,}096$ to $64{,}532$; the flat measured curve suggests that, on these inputs, the degree-8 background rather than the hubs sets the round count.
+
+On real graphs, \vc{} grain with uniform picks reduces rounds from 159{,}582 to 61 on rmat22, from 33{,}360 to 31 on com-orkut, from 28{,}757 to 19 on com-youtube, from 20{,}350 to 188 on soc-LiveJournal1 and from 6{,}070 to 113 on Friendster. The web graph uk-2002 is harder: 194{,}968 rounds drop to 1{,}418.
+
+On near-regular graphs (right panel) the assumption of Proposition~\ref{prop:rounds} fails: every plan contends at its center, its fan and its path. Uniform picks still beat the other rules, but rounds grow from 15 at $\Delta=4$ to 751 at $\Delta=256$, above the logarithmic bound and far below $\Delta^2$.
+
+%% ----------------------------------------------------------------------------
+\subsection{Ablation}
+\label{sec:eval-ablation}
+
+\begin{table}[t]
+\caption{Coloring from scratch at 128 threads: rounds / seconds. (v,c) = \vc{} grain. Original adaptive batch rule.}
+\label{tab:ablation}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrr}
+\toprule
+Graph & vertex & (v,c)+smallest & (v,c)+offset & (v,c)+uniform \\
+\midrule
+rmat22 & 159,582 / 31.8 & 159,603 / 38.5 & 163 / 13.1 & 61 / 10.9 \\
+youtube & 28,757 / 5.9 & 28,759 / 6.7 & 30 / 0.38 & 19 / 0.38 \\
+LiveJournal & 20,350 / 10.8 & 20,349 / 16.1 & 314 / 8.5 & 188 / 8.6 \\
+hubs $\Delta$=16k & 16,331 / 46.5 & 16,332 / 45.2 & 31 / 2.35 & 18 / 2.24 \\
+reg $\Delta$=64 & 3,416 / 6.4 & 1,043 / 8.6 & 240 / 8.2 & 186 / 8.2 \\
+tet120 & 23 / 2.95 & 23 / 4.7 & 16 / 4.3 & 15 / 4.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation} turns on one choice at a time. The \vc{} grain without a spreading pick changes nothing; with offset picks it removes the $\Delta$ rounds; uniform picks cut rounds further (163 to 61 on rmat22). The finer grain also wastes far less work. On the five sparse inputs of Table~\ref{tab:ablation}, a \vc{} plan reserves only 3.4--4.8 keys on average (2.0--2.8 vertices at vertex grain), and the number of plans computed per colored edge drops from 133 to 2.1 on the hub graph, from 12.3 to 1.6 on com-youtube and from 5.4 to 1.8 on rmat22. On the same inputs fans average 1.1--1.3 edges and alternating paths under 0.1 edges, so a plan costs little more than a greedy color choice; on reg ($\Delta=64$) they average 2.1 and 0.8. Fewer rounds do not always mean less time: on tet120 ($\Delta=4$) vertex grain is the fastest despite more rounds. Deterministic priorities (the edge order) need 1.4--6.8$\times$ more rounds than random priorities and are up to 4.9$\times$ slower. Reordering each batch by memory address changed time by up to 19\% with no consistent direction, so we do not use it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig_batch.pdf}
+\caption{Batch rules, coloring from scratch at 128 threads (\vc{} grain, uniform picks), as speedup over the original adaptive rule. Labels give $\Delta$.}
+\label{fig:batch}
+\end{figure}
+
+\paragraph{Batch size.} Figure~\ref{fig:batch} compares the balanced rule of \S\ref{sec:batch} with the original rule and a fixed batch of $10^6$ edges on 12 graphs. The balanced rule is faster than the original on every graph (1.12--1.88$\times$, geometric mean 1.50$\times$) and has a smaller run-to-run spread. The fixed batch is faster than the balanced rule on 8 of 12 graphs, by up to 1.6$\times$ on rmat22, but 5.5$\times$ slower on the regular graph (23.2\,s versus 4.2\,s), where large batches produce mostly losing plans. We use the balanced rule because it never collapses; a per-input choice could gain up to 1.6$\times$ more. With the balanced rule, vertex-grain repair from scratch is 3.9$\times$ faster than seq-mg on wing\_fine (5.4\,s versus 20.9\,s) and 1.9$\times$ on tet120, while on skewed graphs it still needs $\approx\Delta$ rounds; small-$\Delta$ inputs should use vertex grain and large-$\Delta$ inputs \vc{} grain. Within the hybrid the batch rule matters less, since repair is a small part of the time: the largest absolute gains are on the regular graph (3.0\,s to 2.5\,s) and wing\_fine (1.8\,s to 1.45\,s), and the largest loss is 15\% on com-youtube, whose hybrid runs in under 0.1\,s.
+
+%% ----------------------------------------------------------------------------
+\subsection{Hard inputs and limitations}
+\label{sec:eval-hard}
+
+\begin{table}[t]
+\caption{Stress inputs. Time in seconds and alternating-path length (average / maximum). ``Best seq.'' is the faster of seq-mg and seq-mg-rand; ``exact par.'' is the fastest \textsf{par} or \textsf{hybrid} variant at 128 threads. Parallel greedy is faster still but uses up to $\Delta+422$ colors here.}
+\label{tab:hard}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Input & $\Delta$ & best seq. & exact par. & path, seq-mg & path, random \\
+\midrule
+$K_{1001}$ & 1,000 & 1.0 & 9.0 & 52 / 950 & 1.6 / 994 \\
+$K_{2001}$ & 2,000 & 7.2 & 46.7 & 104 / 1,910 & 1.9 / 1,972 \\
+circ, $n$=1M & 32 & 5.5 & 21.9 & 3.4 / 283 & 0.6 / 222 \\
+circ, $n$=200k & 256 & 19.0 & 68.7 & 5.8 / 3,013 & 1.5 / 1,763 \\
+trap, $L$=$10^5$ & 3 & 0.04 & 0.01 & $10^5$ / $10^5$ & $10^4$ / $10^5$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:hard} reports inputs chosen to stress the approach. On cliques and dense circulants, sequential Misra--Gries (randomized picks on cliques, smallest-free on circulants) beats every exact parallel variant (\textsf{par} and \textsf{hybrid}) at 128 threads, by 3.6--9$\times$. Parallel greedy is faster than sequential on the circulants, but it uses from $\Delta+10$ colors (circulant, $\Delta=32$) up to $\Delta+422$ ($K_{2001}$). Every vertex is a hub for all its neighbors, so plans at neighboring vertices compete for the same pairs and the parallel code needs thousands of rounds (6{,}818 on $K_{2001}$). Random picks shorten the average alternating path by up to 55$\times$ (104 to 1.9 edges on $K_{2001}$), but the longest path stays near $\Delta$ for every rule.
+
+The \emph{trap} gadget is built so that deterministic Misra--Gries must flip a path of exactly $L+1$ edges. Random picks reduce the average path 5--10$\times$ but the longest path is still $L+1$. Hybrid escapes the trap entirely: greedy colors the gadget with $\Delta+1$ colors and nothing needs repair.
+
+On low-$\Delta$ meshes, coloring from scratch is the wrong tool (\S\ref{sec:eval-ablation}); hybrid runs 5.6--13$\times$ faster than seq-mg there.
+
+%% ----------------------------------------------------------------------------
+\subsection{Batch-dynamic updates}
+\label{sec:eval-dyn}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig_dynamic.pdf}
+\caption{Sliding-window updates (16 threads): speedup over recoloring from scratch, repair alone and including the graph rebuild.}
+\label{fig:dynamic}
+\end{figure}
+
+We insert a batch of edges and delete the same number of old ones, then repair (\S\ref{sec:dyn}). With 16 threads and batches of 100--10{,}000 edges, repair alone is 26--490$\times$ faster than recoloring from scratch and needs 2--16 rounds (Figure~\ref{fig:dynamic}). Including the CSR rebuild and color transfer, the gain falls to 0.95--4.4$\times$; with $10^6$-edge batches on tet120, updating is no faster than recoloring: on soc-LiveJournal1, rebuilding takes 0.42\,s and transferring colors 0.34\,s, against 0.007--0.011\,s for repair. A dynamic graph representation such as Aspen~\cite{Aspen19} would remove most of that cost; we leave this to future work.
+
+%% ----------------------------------------------------------------------------
+\subsection{Application: race-free face loops}
+\label{sec:eval-app}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/fig_flux.pdf}
+\caption{Face-flux kernels, speedup over a kernel that accumulates with atomics (higher is better). Left: CPU, five meshes. Right: H100 on wing\_fine with a DG-like flux whose cost grows with the number of values per cell.}
+\label{fig:flux}
+\end{figure*}
+
+A classical motivation for edge coloring is race-free accumulation in finite-volume and discontinuous Galerkin solvers: faces of one color can be processed in parallel without atomics~\cite{GiulianiK17}. We compare a colored face loop with atomics and with an owner-computes \emph{gather}, in which each cell loops over its faces and computes its own sum (recomputing each face flux twice, or reading it from a per-face buffer).
+
+On the CPU (Figure~\ref{fig:flux}, left), colored loops run at 0.46--0.76$\times$ the speed of atomics, while gather is 1.33--1.82$\times$ faster than atomics. Shuffling the face order makes atomics 2.5--4.6$\times$ slower, so locality, not contention, makes atomics cheap here. On the H100, gather with recomputation is 2.08--2.53$\times$ faster than atomics at 5--10 values per cell and loses only at about 45 values (0.91$\times$ at 50); on an A100 the crossover is near 35 values. Colored kernels reach 0.56--0.82$\times$. Atomic accumulation was bit-reproducible in none of our trials, colored and gather kernels in all of them, and every kernel matched a serial reference to $2.2\times10^{-16}$ relative error.
+
+We conclude that on current hardware, edge coloring is not a performance optimization for these face loops; it is one of two ways to obtain deterministic results, and gather is the faster one whenever per-cell recomputation is affordable. Coloring remains relevant for scatter-only updates that cannot be recomputed per cell, and as a scheduling primitive in other settings.
+
+%% ============================================================================
+\section{Related Work}
+
+\paragraph{Sequential and parallel theory.} Misra and Gries~\cite{MisraGries92} and Gabow et al.~\cite{GabowEtAl85} give $O(mn)$ and $\tilde O(m\sqrt n)$ algorithms; Assadi et al.~\cite{AssadiEtAl25} give near-linear randomized time. Bernshteyn and Dhawan~\cite{BernshteynDhawan23} analyze random choices in Vizing chains and obtain linear time for bounded $\Delta$; their use of randomness to shorten chains parallels our observation that random picks shorten alternating paths on average. On the parallel side, Karloff and Shmoys~\cite{KarloffShmoys87} gave the first polylogarithmic-in-$n$ algorithm, and recent work improved the $\Delta$ dependence to $O(\Delta^4\log^4 n)$~\cite{ElkinKhuzman26}, $\tilde O(\Delta^2)$ randomized~\cite{FinemanMohammadi26} and $\tilde O(\min\{\Delta,\sqrt n\})$~\cite{GilibertiHY26}. Elkin and Khuzman also give a fast parallel algorithm for updating a coloring, related to our batch-dynamic setting. None of these works reports an implementation. They process concurrent fans by selecting sets of uncolored edges whose fans are pairwise vertex-disjoint: Elkin and Khuzman take an independent set in a graph that links uncolored edges at distance at most two, then group fans by color pair and remove path-endpoint conflicts~\cite{ElkinKhuzman26}; Fineman and Mohammadi build a conflict graph in which two fans conflict if they share a vertex, and detect path-endpoint conflicts by matching (vertex, designated color) records~\cite{FinemanMohammadi26}. Their color-specific records resolve conflicts at path endpoints after fans have been chosen vertex-disjoint. We instead record the complete read and write set of each step, fan included, at \vc{} granularity, and admit any set of steps whose sets are disjoint, so fans sharing a vertex do not conflict unless they touch the same color there. This is what allows many repairs at one hub per round; in exchange, the theoretical algorithms select steps so as to prove a depth bound, and we give none.
+
+\paragraph{Practical parallel coloring.} Vertex coloring in parallel is well studied: Jones--Plassmann~\cite{JonesPlassmann93}, speculative coloring~\cite{GebremedhinManne00} and ordering heuristics with provable depth~\cite{HasenplaughKSL14}, as implemented in GBBS~\cite{GBBS18}. Applied to the line graph, these give greedy edge colorings without the $\Delta+1$ guarantee. Deterministic reservations~\cite{BlellochFGS12} are our starting point; the \vc{} keys are an instance of reserving the precise state a step depends on rather than coarse objects. Giuliani and Krivodonova~\cite{GiulianiK17} use edge coloring for race-free face loops on GPUs; our results in \S\ref{sec:eval-app} suggest that owner-computes gathers are a strong alternative on current hardware.
+
+%% ============================================================================
+\section{Conclusion}
+
+Parallel Misra--Gries with vertex reservations is serialized by high-degree vertices. Reserving \vc{} pairs and picking free colors uniformly removes that bottleneck on graphs with hubs, and a greedy-plus-repair hybrid gives $(\Delta+1)$-colorings at nearly the cost of parallel greedy, up to 1.8B edges. Dense near-regular graphs remain hard, and a worst-case bound for the fine-grained scheme is open. Open directions include a combined depth analysis with the recent theoretical algorithms, a dynamic graph representation for batch updates, and choosing the batch rule per input.
+
+\section*{Acknowledgments}
+The author used an AI assistant (Claude, Anthropic) for code development, experiment scripts, data analysis, figure generation and formatting; all code, results and text were checked by the author, who takes full responsibility for them.
+\ifanon\else
+The author thanks Laxman Dhulipala for guidance and feedback on this work, which began as a course project in CMSC 858N at the University of Maryland.
+The author acknowledges the University of Maryland supercomputing resources (\url{https://hpcc.umd.edu}) made available for conducting the research reported in this paper.
+\fi
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\appendix
+\section{Additional Results}
+
+\paragraph{Colors.} Sequential greedy uses exactly $\Delta$ colors on every skewed real graph, roadNet-PA, delaunay\_n24 and the tetrahedral meshes, and $\Delta+3$ on the wing meshes; parallel greedy uses $\Delta+1$ to $\Delta+27$. seq-mg, par and hybrid always use at most $\Delta+1$ (occasionally $\Delta$).
+
+\paragraph{Memory.} Peak resident memory for hybrid is 17.6\,GB on com-orkut and 186\,GB on com-friendster, essentially the same as parallel greedy (17.7 and 186\,GB), so the repair phase adds no measurable memory.
+
+\paragraph{Deterministic order.} With priorities given by edge order, \vc{} grain produces the same coloring in every run; it needs 22 rounds on tet120 and 895 on rmat22 (random: 16 and 163).
+
+\paragraph{Reproducibility.} The artifact contains build scripts, the test suite, the benchmark driver, the job scripts for every experiment in this paper, the mesh converter for the BSCW grids, and the figure scripts.
+
+\end{document}
